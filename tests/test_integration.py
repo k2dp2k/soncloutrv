@@ -12,6 +12,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from homeassistant.core import HomeAssistant, ServiceCall, State
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.components import persistent_notification
 from homeassistant.components.climate import HVACMode
 from homeassistant.helpers import entity_registry as er
@@ -685,6 +686,121 @@ async def test_assist_heater_is_limited_to_three_hours(hass: HomeAssistant, mqtt
         hass.states.async_set(ROOM, "20.0", {"device_class": "temperature"}, force_update=True)
         await _wait(hass, freezer, 5 * 60)
     assert trv.last("number", "set_value", demand)["value"] == 100
+
+
+async def test_assist_stays_off_after_a_raised_target(hass: HomeAssistant, mqtt_mock, freezer) -> None:
+    """30.12.2026: 21.0 -> 21.5 C put the towel radiator on full for an hour."""
+    trv = FakeTRV(hass)
+    trv.setup_states(room=20.9)
+    floor, towel, base = await _setup_bath(hass, trv)
+    t = runtime.climate_for_entry(hass, towel.entry_id)
+    f = runtime.climate_for_entry(hass, floor.entry_id)
+    for c in (f, t):
+        await c.async_set_temperature(temperature=21.0)
+    await _wait(hass, freezer, 5 * 60)
+    for c in (f, t):
+        await c.async_set_temperature(temperature=21.5)
+    demand = f"number.{base}_pi_heating_demand"
+    assert trv.last("number", "set_value", demand)["value"] == 0
+    assert f._demand > 0
+    # the floor does not get the room there: now the radiator helps
+    for _ in range(60):  # 5 h
+        hass.states.async_set(ROOM, "20.9", {"device_class": "temperature"}, force_update=True)
+        await _wait(hass, freezer, 5 * 60)
+        if trv.last("number", "set_value", demand)["value"] == 100:
+            break
+    assert trv.last("number", "set_value", demand)["value"] == 100
+    assert f._controller.other_heat_until is not None
+
+
+async def test_assist_needs_a_measured_deficit(hass: HomeAssistant, mqtt_mock, freezer) -> None:
+    """26.12.2026: one sensor step of -0.5 K started it 0.1 K below the target."""
+    trv = FakeTRV(hass)
+    trv.setup_states(room=21.9)
+    _, towel, base = await _setup_bath(hass, trv)
+    for _ in range(6):
+        await _wait(hass, freezer, 5 * 60)
+    hass.states.async_set(ROOM, "21.4", {"device_class": "temperature"})
+    demand = f"number.{base}_pi_heating_demand"
+    for _ in range(4):
+        await _wait(hass, freezer, 5 * 60)
+        assert trv.last("number", "set_value", demand)["value"] == 0
+    hass.states.async_set(ROOM, "20.9", {"device_class": "temperature"})
+    for _ in range(3):
+        await _wait(hass, freezer, 5 * 60)
+    assert trv.last("number", "set_value", demand)["value"] == 100
+
+
+async def _call(hass: HomeAssistant, service: str, **data: Any) -> None:
+    await hass.services.async_call(DOMAIN, service, {"entity_id": "climate.trv_wohn", **data}, blocking=True)
+
+
+async def test_away_and_back_by_hand(hass: HomeAssistant, mqtt_mock) -> None:
+    entry, _ = await _setup(hass)
+    await _call(hass, "set_away")
+    state = hass.states.get("climate.trv_wohn")
+    assert state.attributes["temperature"] == 18.0
+    assert state.attributes["away"] is True and state.attributes["away_return_target"] == 21.5
+    # a second call changes the set-back, not the remembered target
+    await _call(hass, "set_away", temperature=17)
+    assert hass.states.get("climate.trv_wohn").attributes["away_return_target"] == 21.5
+    await _call(hass, "clear_away")
+    state = hass.states.get("climate.trv_wohn")
+    assert state.attributes["temperature"] == 21.5 and state.attributes["away"] is False
+    # a target set by hand ends the absence for good
+    await _call(hass, "set_away")
+    climate = runtime.climate_for_entry(hass, entry.entry_id)
+    await climate.async_set_temperature(temperature=20.0)
+    await _call(hass, "clear_away")
+    assert hass.states.get("climate.trv_wohn").attributes["temperature"] == 20.0
+
+
+async def test_away_preheats_for_the_return(hass: HomeAssistant, mqtt_mock, freezer) -> None:
+    entry, _ = await _setup(hass)
+    until = dt_util.now() + timedelta(hours=24)
+    # local time without an offset, as the datetime selector sends it
+    await _call(hass, "set_away", until=until.strftime("%Y-%m-%d %H:%M:%S"))
+    climate = runtime.climate_for_entry(hass, entry.entry_id)
+    hours = 0.0
+    while climate._attr_native_target_temperature < 21.0 and hours < 30:
+        hass.states.async_set(ROOM, "20.0", {"device_class": "temperature"}, force_update=True)
+        await _wait(hass, freezer, 15 * 60)
+        hours += 0.25
+    # 1.5 K / 0.3 K/h + 1 h dead time = 6 h before the return
+    assert 17.5 <= hours <= 18.75
+    assert hass.states.get("climate.trv_wohn").attributes["away"] is False
+
+
+async def test_away_rejects_a_return_in_the_past_and_skips_off(hass: HomeAssistant, mqtt_mock) -> None:
+    entry, _ = await _setup(hass)
+    with pytest.raises(ServiceValidationError):
+        await _call(hass, "set_away", until="2020-01-01 12:00:00")
+    climate = runtime.climate_for_entry(hass, entry.entry_id)
+    await climate.async_set_hvac_mode(HVACMode.OFF)
+    await _call(hass, "set_away")
+    state = hass.states.get("climate.trv_wohn")
+    assert state.state == "off" and state.attributes["temperature"] == 21.5
+
+
+async def test_away_survives_a_restart(hass: HomeAssistant, mqtt_mock) -> None:
+    until = (dt_util.now() + timedelta(days=2)).isoformat()
+    mock_restore_cache(
+        hass,
+        [State("climate.trv_wohn", "heat", {"temperature": 18.0, "away": True, "away_return_target": 22.0, "away_until": until})],
+    )
+    await _setup(hass)
+    state = hass.states.get("climate.trv_wohn")
+    assert state.attributes["temperature"] == 18.0
+    assert state.attributes["away_return_target"] == 22.0
+    assert dt_util.parse_datetime(state.attributes["away_until"]) == dt_util.parse_datetime(until)
+
+
+async def test_no_deprecated_climate_members(hass: HomeAssistant, mqtt_mock, caplog) -> None:
+    await _setup(hass)
+    state = hass.states.get("climate.trv_wohn")
+    assert state.attributes["current_temperature"] == 20.5
+    assert state.attributes["temperature"] == 21.5
+    assert "native_" not in caplog.text  # wording of the HA 2026.12 deprecation
 
 
 async def test_heater_role_can_be_forced_primary(hass: HomeAssistant, mqtt_mock) -> None:

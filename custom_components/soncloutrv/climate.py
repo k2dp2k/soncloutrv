@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import csv
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import os
 from typing import Any
+
+import voluptuous as vol
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -43,6 +45,8 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -197,6 +201,16 @@ SENSOR_DEAD_MIN = 12 * 3600  # never earlier than this (short timeouts)
 # switch off and lock out for ASSIST_LOCKOUT.
 ASSIST_MAX_ON = 3 * 3600
 ASSIST_LOCKOUT = 3600
+# Absence (service set_away): default set-back and how early the heating starts
+# before the announced return. Measured on 30.12.2026: 0.26 K/h for a small
+# step; simulated 0.35 K/h for a large one, plus the dead time of the screed.
+AWAY_TEMPERATURE = 18.0  # °C
+PREHEAT_RATE = 0.3  # K/h
+PREHEAT_DEAD_TIME = 3600  # s
+PREHEAT_MAX = 24 * 3600  # s
+# While an assist heater runs, and this long afterwards, the slope of the room
+# does not describe the floor loop (room model).
+ASSIST_AFTERGLOW = 3600  # s
 # The TRV's own sensor is only usable as a fallback / plausibility reference
 # while its offset to the room sensor is stable. A head that sits on the
 # return pipe (Bosch on a towel radiator) or inside the ClouSet box next to
@@ -257,14 +271,50 @@ async def async_setup_entry(
     platform.async_register_entity_service("calibrate_valve", {}, "async_calibrate_valve")
     platform.async_register_entity_service("reset_learning", {}, "async_reset_learning")
     platform.async_register_entity_service("exercise_valve", {}, "async_trigger_valve_exercise")
+    platform.async_register_entity_service(
+        "set_away",
+        {
+            vol.Optional("temperature", default=AWAY_TEMPERATURE): vol.Coerce(float),
+            vol.Optional("until"): cv.datetime,
+        },
+        "async_set_away",
+    )
+    platform.async_register_entity_service("clear_away", {}, "async_clear_away")
 
 
-class SonClouTRVClimate(ClimateEntity, RestoreEntity):
+if hasattr(ClimateEntity, "native_current_temperature"):
+
+    class _NativeTemperatures:
+        """HA 2026.12 or newer: ClimateEntity reads the native_* names itself."""
+
+else:
+
+    class _NativeTemperatures:
+        """Older HA: serve the native_* values under the former names.
+
+        HA 2026.12 deprecates current_temperature, target_temperature and
+        temperature_unit of climate entities (removed in 2027.11).
+        """
+
+        @property
+        def temperature_unit(self) -> str:
+            return self._attr_native_temperature_unit
+
+        @property
+        def current_temperature(self) -> float | None:
+            return self._attr_native_current_temperature
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self._attr_native_target_temperature
+
+
+class SonClouTRVClimate(_NativeTemperatures, ClimateEntity, RestoreEntity):
     """SonTRV thermostat."""
 
     _attr_should_poll = False
     _attr_precision = PRECISION_TENTHS
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.1
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -334,10 +384,13 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
 
         self._attr_min_temp = float(conf.get(CONF_MIN_TEMP, DEFAULT_MIN_TEMP))
         self._attr_max_temp = float(conf.get(CONF_MAX_TEMP, DEFAULT_MAX_TEMP))
-        self._attr_target_temperature = float(conf.get(CONF_TARGET_TEMP, DEFAULT_TARGET_TEMP))
-        self._configured_target = self._attr_target_temperature
+        self._attr_native_target_temperature = float(conf.get(CONF_TARGET_TEMP, DEFAULT_TARGET_TEMP))
+        self._configured_target = self._attr_native_target_temperature
+        # Absence: target to return to and (optional) time of the return
+        self._away_return_target: float | None = None
+        self._away_until: float | None = None
         self._attr_hvac_mode = HVACMode.HEAT
-        self._attr_current_temperature: float | None = None
+        self._attr_native_current_temperature: float | None = None
 
         # --- live settings (filled by _load_settings) ----------------------
         self._heating_type = HEATING_TYPE_FLOOR
@@ -515,7 +568,8 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         configured = _to_float(conf.get(CONF_TARGET_TEMP))
         if configured is not None and configured != self._configured_target:
             self._configured_target = configured
-            self._attr_target_temperature = min(
+            self._end_away()
+            self._attr_native_target_temperature = min(
                 self._attr_max_temp, max(self._attr_min_temp, configured)
             )
         if self._controller is not None:
@@ -577,9 +631,10 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
                 # running (options dialog + reload): the new option wins.
                 pass
             elif restored_target is not None:
-                self._attr_target_temperature = min(
+                self._attr_native_target_temperature = min(
                     self._attr_max_temp, max(self._attr_min_temp, restored_target)
                 )
+                self._restore_away(last_state)
             offset = _to_float(last_state.attributes.get("sensor_fallback_offset"))
             if offset is not None and abs(offset) < 5:
                 self._local_offset = offset
@@ -729,7 +784,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             _LOGGER.debug("%s: ignoring implausible temperature %s", self.name, value)
             return
         ts = _reported_ts(state)
-        self._attr_current_temperature = value
+        self._attr_native_current_temperature = value
         self._temp_source = "sensor"
         if self._controller is not None:
             self._controller.add_temperature(ts, value)
@@ -972,6 +1027,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         now = _now_ts()
         if self._is_exercising:
             return
+        self._check_away_return(now)
 
         # ----- OFF -----
         if self._attr_hvac_mode == HVACMode.OFF:
@@ -980,6 +1036,11 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             self._cancel_pwm()
             if self._controller is not None and self._room_all_off():
                 self._controller.frozen = False
+                if not any(
+                    c._window_freeze_active for c in runtime.room_climates(self.hass, self._room_key)
+                ):
+                    self._controller.observe_idle(now)
+                    runtime.schedule_save(self.hass)
             await self._async_write_valve(0, force=force_write)
             await self._async_ensure_trv_mode(HVACMode.OFF)
             self._active = False
@@ -994,9 +1055,9 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         self._notify_sensor_failure()
         if source == "trv_sensor" and temp is not None and self._controller is not None:
             self._controller.add_temperature(now, temp)
-            self._attr_current_temperature = round(temp, 2)
+            self._attr_native_current_temperature = round(temp, 2)
         elif source == "sensor" and temp is not None:
-            self._attr_current_temperature = temp
+            self._attr_native_current_temperature = temp
             ctrl = self._controller
             if (
                 self._sensor_stale
@@ -1045,7 +1106,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
 
         # ----- controller -----
         ctrl = self._controller
-        target = self._attr_target_temperature
+        target = self._attr_native_target_temperature
         if ctrl is None or target is None:
             return
         compute_mode = self._control_mode if self._control_mode in (
@@ -1056,15 +1117,30 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             # Two-point on the predicted error, asymmetric around the target:
             # on below target - ASSIST_ON_BELOW, off above target - ASSIST_OFF_BELOW.
             centre = (ASSIST_ON_BELOW + ASSIST_OFF_BELOW) / 2
+            # A raised target is the job of the floor loop: the assist heater
+            # only joins in when the room lags behind the floor's ramp.
+            measured = temp if temp is not None else target
+            reference = ctrl.setpoint_reference(
+                now, target, measured, get_profile(HEATING_TYPE_FLOOR).setpoint_ramp
+            )
             result = ctrl.compute(
                 now,
-                target - centre,
+                reference - centre,
                 heating_enabled=True,
                 mode=CONTROL_MODE_BINARY,
                 hysteresis=(ASSIST_ON_BELOW - ASSIST_OFF_BELOW) / 2,
                 comfort_target=target,
             )
             result.reason = "assist"
+            if (
+                result.demand > 0
+                and self._assist_on_since is None
+                and measured > reference - ASSIST_ON_BELOW
+            ):
+                # Switch on for a measured deficit only. A single sensor step
+                # extrapolated over the horizon looked like one (26.12.2026:
+                # on at 0.1 K below the target).
+                result.demand = 0.0
             if result.demand > 0:
                 if self._assist_lockout_until is not None and now < self._assist_lockout_until:
                     result.demand = 0.0
@@ -1085,6 +1161,10 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
                     result.reason = "assist_lockout"
             else:
                 self._assist_on_since = None
+            if result.demand > 0:
+                for other in runtime.room_climates(self.hass, self._room_key):
+                    if other._controller is not None and other._controller is not ctrl:
+                        other._controller.other_heat_until = now + ASSIST_AFTERGLOW
             self._last_result = result
             self._demand = result.demand
         elif source == "none":
@@ -1198,7 +1278,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         if ctrl is None or ctrl.recovery_start is None:
             return False
         elapsed = now - ctrl.recovery_start
-        temp = self._attr_current_temperature
+        temp = self._attr_native_current_temperature
         ref = ctrl.window_ref_temp
         _, slope = ctrl.trend.estimate(now)
         done = (
@@ -1350,7 +1430,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             self._window_freeze_active = True
             self._window_by_sensor = by_sensor
             self._window_freeze_start = dt_util.now()
-            self._window_min_temp = self._attr_current_temperature
+            self._window_min_temp = self._attr_native_current_temperature
             ctrl = self._controller
             if ctrl is not None:
                 if ctrl.recovery_start is not None:
@@ -1361,7 +1441,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
                     )
                     ctrl.recovery_start = None
                 elif not ctrl.frozen or ctrl.window_ref_temp is None:
-                    ctrl.window_ref_temp = self._attr_current_temperature
+                    ctrl.window_ref_temp = self._attr_native_current_temperature
                 ctrl.frozen = True
             _LOGGER.info("%s: window open -> valve closed, learning frozen", self.name)
         elif by_sensor:
@@ -1568,7 +1648,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
 
     async def _async_sync_external_temperature(self) -> None:
         """Send the room temperature to the TRV (external sensor input)."""
-        temp = self._attr_current_temperature
+        temp = self._attr_native_current_temperature
         # "hold" (no usable sensor) still re-sends the last known value: the
         # Bosch would otherwise fall back to its own sensor on the return pipe
         # and regulate on the water temperature.
@@ -1649,7 +1729,7 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         set-point therefore follows the commanded position: shut -> minimum,
         fully open -> maximum, so both agree; in between the room target.
         """
-        target = self._attr_target_temperature
+        target = self._attr_native_target_temperature
         state = self.hass.states.get(self._valve_entity)
         if target is None or state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
@@ -1694,9 +1774,9 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             self.entity_id,
             self._heating_type,
             self._control_mode,
-            self._attr_current_temperature,
+            self._attr_native_current_temperature,
             self._temp_source,
-            self._attr_target_temperature,
+            self._attr_native_target_temperature,
             None if r is None else round(r.error, 3),
             None if r is None else round(r.predicted_error, 3),
             None if r is None else round(r.slope, 3),
@@ -1812,17 +1892,23 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
             "window_open_pending": self._window_check_unsub is not None,
             "window_open_delay": self._window_open_delay,
             "disturbance": bool(r and getattr(r, "disturbance", False)),
+            "setpoint_transition": None if ctrl is None else ctrl.setpoint_transition,
+            "away": self._away_return_target is not None,
+            "away_return_target": self._away_return_target,
+            "away_until": None
+            if self._away_until is None
+            else dt_util.as_local(dt_util.utc_from_timestamp(self._away_until)).isoformat(),
         }
         if ctrl is not None:
             try:
-                attrs.update(ctrl.insights(self._attr_target_temperature, self._demand))
+                attrs.update(ctrl.insights(self._attr_native_target_temperature, self._demand))
             except Exception:  # pragma: no cover - insights must never break the entity
                 _LOGGER.debug("%s: insights not available", self.name, exc_info=True)
-        if self._attr_current_temperature is not None and self._attr_target_temperature is not None:
+        if self._attr_native_current_temperature is not None and self._attr_native_target_temperature is not None:
             attrs[ATTR_TEMPERATURE_DIFFERENCE] = round(
-                self._attr_target_temperature - self._attr_current_temperature, 1
+                self._attr_native_target_temperature - self._attr_native_current_temperature, 1
             )
-            attrs[ATTR_EXTERNAL_TEMP] = self._attr_current_temperature
+            attrs[ATTR_EXTERNAL_TEMP] = self._attr_native_current_temperature
         if self._trv_internal_temp is not None:
             attrs[ATTR_TRV_INTERNAL_TEMP] = self._trv_internal_temp
         if self._trv_battery is not None:
@@ -1843,15 +1929,80 @@ class SonClouTRVClimate(ClimateEntity, RestoreEntity):
         temperature = _to_float(kwargs.get(ATTR_TEMPERATURE))
         if temperature is None:
             return
-        self._attr_target_temperature = min(self._attr_max_temp, max(self._attr_min_temp, temperature))
+        self._end_away()  # a target set by hand ends the absence
+        self._attr_native_target_temperature = min(self._attr_max_temp, max(self._attr_min_temp, temperature))
         self.async_write_ha_state()
         await self._async_control("target", force_write=False)
+
+    # ----- absence -----------------------------------------------------
+    async def async_set_away(self, temperature: float = AWAY_TEMPERATURE, until: datetime | None = None) -> None:
+        """Lower the target for an absence and remember the current one.
+
+        With ``until`` the heating starts early enough to be back at the old
+        target at that time. Circuits that are switched off stay untouched.
+        """
+        if self._attr_hvac_mode == HVACMode.OFF:
+            return
+        until_ts = None if until is None else dt_util.as_utc(until).timestamp()
+        if until_ts is not None and until_ts <= _now_ts():
+            raise ServiceValidationError(f"{self.name}: the return time {until} is in the past")
+        if self._away_return_target is None:
+            self._away_return_target = self._attr_native_target_temperature
+        self._away_until = until_ts
+        # never warmer than before
+        away = min(temperature, self._away_return_target)
+        self._attr_native_target_temperature = min(self._attr_max_temp, max(self._attr_min_temp, away))
+        _LOGGER.info("%s: absence, target %.1f until %s", self.name, away, until or "further notice")
+        await self._async_control("target")
+
+    async def async_clear_away(self) -> None:
+        """End the absence and return to the target from before."""
+        if self._away_return_target is None:
+            return
+        self._attr_native_target_temperature = self._away_return_target
+        self._end_away()
+        await self._async_control("target")
+
+    @callback
+    def _end_away(self) -> None:
+        self._away_return_target = None
+        self._away_until = None
+
+    @callback
+    def _restore_away(self, last_state: State) -> None:
+        target = _to_float(last_state.attributes.get("away_return_target"))
+        if target is None:
+            return
+        self._away_return_target = min(self._attr_max_temp, max(self._attr_min_temp, target))
+        until = dt_util.parse_datetime(str(last_state.attributes.get("away_until")))
+        self._away_until = None if until is None else until.timestamp()
+
+    @callback
+    def _check_away_return(self, now: float) -> None:
+        """Return to the old target in time for the announced return."""
+        if self._away_return_target is None or self._away_until is None:
+            return
+        temp = self._attr_native_current_temperature
+        lead = 0.0
+        if temp is None or temp < self._away_return_target:
+            deficit = self._away_return_target - (
+                temp if temp is not None else self._attr_native_target_temperature
+            )
+            lead = min(PREHEAT_MAX, PREHEAT_DEAD_TIME + deficit / PREHEAT_RATE * 3600)
+        if now < self._away_until - lead:
+            return
+        _LOGGER.info("%s: absence ends, heating up to %.1f", self.name, self._away_return_target)
+        self._attr_native_target_temperature = self._away_return_target
+        self._end_away()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set the HVAC mode."""
         if hvac_mode not in self._attr_hvac_modes:
             _LOGGER.warning("%s: unsupported hvac_mode %s", self.name, hvac_mode)
             return
+        if hvac_mode == HVACMode.OFF and self._away_return_target is not None:
+            self._attr_native_target_temperature = self._away_return_target
+            self._end_away()
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
         await self._async_control("mode", force_write=True)

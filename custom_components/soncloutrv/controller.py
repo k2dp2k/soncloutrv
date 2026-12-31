@@ -104,6 +104,12 @@ class HeatingProfile:
     # open for half a day) and followed with max_air_rate again.
     draft_cool_rate: float = 0.2  # K/h
     draft_max_s: float = 3 * 3600
+    # How fast (K/h) the room is expected to follow a raised target. The
+    # integral only learns from what the room lags behind this ramp: the
+    # heat-up itself says nothing about the steady-state demand (30.12.2026:
+    # target 21.0 -> 21.5 C, integral 5 -> 13 % within three hours, then six
+    # hours above the target). None = no ramp (radiators).
+    setpoint_ramp: float | None = None
     # Time constant (h) of the heat store between valve and room air, used
     # by the learned room model (insights.ThermalModel).
     floor_lag_h: float = 0.25
@@ -122,6 +128,7 @@ PROFILES: dict[str, HeatingProfile] = {
         pwm_period_s=60 * 60,
         ff_learn_tau_s=24 * 3600,
         max_air_rate=0.8,
+        setpoint_ramp=0.25,
         floor_lag_h=2.0,
     ),
     # Radiator / towel radiator. Ti = 40 min.
@@ -158,6 +165,14 @@ DISTURBANCE_BAND = 0.3  # K
 # DRAFT_ONSET_S after it started to fall faster than the limit.
 DRAFT_GAP = 0.6  # K
 DRAFT_ONSET_S = 30 * 60
+# How far (K) above the ramp after a raised target the proportional part aims.
+SETPOINT_LEAD = 1.5
+# After a lowered target the room coasts for a day or two behind the shut
+# valve. That is no over-temperature the integral could learn from; after
+# this time it counts as one again (neighbours, sun).
+COAST_MAX_S = 48 * 3600
+# The coasting is over once the room is this close to the new target.
+COAST_BAND = 0.1  # K
 
 
 # Gains that earlier versions wrote into the options as defaults. When the
@@ -358,6 +373,14 @@ class RoomController:
     # after the window closed.
     window_ref_temp: float | None = None
     recovery_start: float | None = None
+    # Setpoint change being worked off (see setpoint_reference)
+    _sp_target: float | None = None
+    _sp_ref: float | None = None  # ramp after a raised target
+    _sp_ts: float | None = None
+    _coast_since: float | None = None  # lowered target, room still above it
+    # Another heater warms the room until then (towel radiator next to the
+    # floor loop): the slope does not describe this controller's circuit.
+    other_heat_until: float | None = None
 
     def __post_init__(self) -> None:
         self.trend = TemperatureTrend(self.settings.profile.slope_window_s)
@@ -415,6 +438,43 @@ class RoomController:
             self._t_ctrl += clamp(temp - self._t_ctrl, -down, step)
         self._t_ctrl_ts = now
         return self._t_ctrl
+
+    # --- setpoint changes ----------------------------------------------
+    def setpoint_reference(self, now: float, target: float, temp: float, rate: float | None) -> float:
+        """Temperature the room can be expected to have after a new target.
+
+        Raised target: starts at the current temperature and climbs with
+        ``rate`` (K/h) to the target. Otherwise the target itself.
+        """
+        previous = self._sp_target
+        self._sp_target = target
+        if rate is None or previous is None:
+            self._sp_ref = None
+            self._coast_since = None
+        elif target > previous + 0.01:
+            self._coast_since = None
+            if self._sp_ref is None:
+                self._sp_ref = temp
+        elif target < previous - 0.01:
+            self._sp_ref = None
+            self._coast_since = now
+        elif self._sp_ref is not None and self._sp_ts is not None:
+            self._sp_ref += rate * max(0.0, now - self._sp_ts) / 3600.0
+        self._sp_ts = now
+        if self._sp_ref is not None and self._sp_ref >= target:
+            self._sp_ref = None
+        if self._coast_since is not None and (
+            temp <= target + COAST_BAND or not 0 <= now - self._coast_since <= COAST_MAX_S
+        ):
+            self._coast_since = None
+        return target if self._sp_ref is None else self._sp_ref
+
+    @property
+    def setpoint_transition(self) -> str | None:
+        """"heat_up", "coast" or None while a new target is worked off."""
+        if self._sp_ref is not None:
+            return "heat_up"
+        return "coast" if self._coast_since is not None else None
 
     # --- configuration -------------------------------------------------
     def apply_settings(self, settings: ControllerSettings) -> None:
@@ -617,7 +677,23 @@ class RoomController:
             return result
 
         # PID (and PWM, which uses the same demand)
-        p_term = s.kp * predicted_error
+        # What the integral learns from while a new target is worked off: only
+        # the lag behind the ramp when heating up, nothing while coasting.
+        reference = self.setpoint_reference(now, target, temp, profile.setpoint_ramp)
+        transition = self.setpoint_transition
+        learn_error = error
+        if transition == "heat_up" and error > 0:
+            learn_error = clamp(reference - temp, 0.0, error)
+        elif transition == "coast" and error < 0:
+            learn_error = 0.0
+        # A large step (back from an absence) would charge the screed at full
+        # power until the room arrives, and the stored heat then carries it
+        # K above the target. The proportional part therefore never works
+        # towards more than SETPOINT_LEAD above the ramp.
+        p_error = predicted_error
+        if transition == "heat_up":
+            p_error = min(predicted_error, predicted_error - target + reference + SETPOINT_LEAD)
+        p_term = s.kp * p_error
         d_term = -s.kd * slope  # kd in % per K/h
         ff_term = self._feed_forward(target)
 
@@ -638,7 +714,7 @@ class RoomController:
         # integral up and overshoot later), and then at half the rate.
         in_band = abs(error) <= profile.integration_band
         stuck = (error > 0 and slope < 0.1) or (error < 0 and slope > -0.1)
-        if can_learn and not self.no_heat_supply and (in_band or stuck):
+        if can_learn and learn_error != 0.0 and not self.no_heat_supply and (in_band or stuck):
             # Anti-windup: do not integrate further into a saturated output.
             pushing_up = error > 0 and unclamped >= 100.0
             # A positive integral may always be unlearned while the room stays
@@ -654,7 +730,7 @@ class RoomController:
                 pushing_down = True
             if not (pushing_up or pushing_down):
                 rate = 1.0 if in_band else 0.5
-                step = s.ki * error * dt * rate
+                step = s.ki * learn_error * dt * rate
                 if error < 0 and unclamped <= 0.0 and self.integral > 0.0:
                     # unlearning behind a closed valve stops at zero
                     self.integral = max(0.0, self.integral + step)
@@ -674,7 +750,8 @@ class RoomController:
 
         if can_learn:
             self._supervise_supply(now, demand, error, slope)
-            self._learn_feed_forward(dt, target, demand, error, slope, ff_term)
+            if transition is None:
+                self._learn_feed_forward(dt, target, demand, error, slope, ff_term)
 
         result = ControllerResult(
             demand=demand,
@@ -727,9 +804,27 @@ class RoomController:
         """Feed the comfort statistics and the learned room model."""
         if not heating_enabled or self.frozen:
             return
-        self.comfort.add(now, temp - target)
+        if self._coast_since is None:
+            # Cooling down to a lowered target is intended, not bad control.
+            self.comfort.add(now, temp - target)
         outside = self._outside_filtered
-        if outside is not None and not disturbance and not self.no_heat_supply:
+        other_heat = self.other_heat_until is not None and now < self.other_heat_until
+        if outside is not None and not disturbance and not self.no_heat_supply and not other_heat:
+            self.model.update(now, temp, slope, outside)
+
+    def observe_idle(self, now: float) -> None:
+        """Let the room model learn while the room is switched off.
+
+        The valve is shut and nothing disturbs: the best data there is for
+        the heat loss and the foreign heat. No comfort statistics (there is
+        no target) and no skill score.
+        """
+        temp, slope = self.trend.estimate(now)
+        outside = self._outside_filtered
+        if temp is None or outside is None:
+            return
+        disturbance = abs(temp - self._rate_limited(now, temp)) > DISTURBANCE_BAND
+        if not disturbance:
             self.model.update(now, temp, slope, outside)
 
     def insights(self, target: float | None, demand: float) -> dict[str, Any]:

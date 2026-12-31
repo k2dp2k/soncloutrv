@@ -173,7 +173,7 @@ Die ersten drei sind adaptive Regelung. Das Raummodell ist ein lernendes Modell 
 - `b` – wie schnell volle Heizleistung den Raum erwärmt (K/h), `u_Estrich` ist der Heizbedarf, verzögert um die Speicherzeit des Estrichs (2 h, Heizkörper 15 min),
 - `c` – Wärme, die nicht von dieser Heizung kommt: Nachbarn, Sonne, Personen, Geräte (K/h).
 
-Gelernt wird nur in ungestörten Phasen (kein Fenster, keine Zugluft, keine Erholungsphase). Prognosen erscheinen nach einem Tag Lernzeit (96 Regelzyklen). Bei mildem Wetter ist das Ventil meist zu: Dann kann `b` nicht gelernt werden, und das Modell meldet eine niedrige Sicherheit (`confidence`), statt einen Wert zu erfinden.
+Gelernt wird nur in ungestörten Phasen (kein Fenster, keine Zugluft, keine Erholungsphase), ab v2.8.0 auch in ausgeschalteten Räumen. Prognosen erscheinen nach einem Tag Lernzeit (96 Regelzyklen). Bei mildem Wetter ist das Ventil meist zu: Dann kann `b` nicht gelernt werden, und das Modell meldet eine niedrige Sicherheit (`confidence`), statt einen Wert zu erfinden.
 
 Simulation (`tests/sim_model.py`, ClouSet-Raum, drei Wochen):
 
@@ -257,6 +257,8 @@ Beide über Zigbee2MQTT.
 - `soncloutrv.calibrate_valve` – TRV-Kalibrierung, danach wird die Stellung neu gesendet
 - `soncloutrv.reset_learning` – gelernten Bedarf des Raums zurücksetzen
 - `soncloutrv.exercise_valve` – Ventil durchbewegen
+- `soncloutrv.set_away` – Abwesenheit: Sollwert absenken (Standard 18 °C) und den bisherigen merken; mit `until` ist er zur Rückkehrzeit wieder erreicht. Beispiel-Automation in `docs/analyse-2026-12-31.md`
+- `soncloutrv.clear_away` – Abwesenheit beenden, bisherigen Sollwert wiederherstellen
 
 ## ⚡ Start & Ausfallsicherheit
 
@@ -269,7 +271,7 @@ Beide über Zigbee2MQTT.
 
 - **Saisonschalter**: Alle Thermostate auf `heat` (z. B. per Automation aus einem `input_select`), im Sommer auf `off`. Mehr ist nicht nötig: Sollwerte, Fenster, Sensorausfälle, TRV-Neustarts und der Verkalkungsschutz werden von der Integration behandelt. Vollautomatisch: Statistik-Helfer „3-Tage-Mittel“ auf die Außentemperatur, Automation mit `numeric_state` unter 15 °C (1 h) → Winter, über 18 °C (24 h) → Sommer.
 - **Offener Raum mit mehreren Kreisen** (Wohnzimmer + Küche, ein Thermometer): beiden Thermostaten denselben Raum zuweisen. Sie teilen sich dann einen lernenden Regler, beide Ventile bekommen denselben Bedarf, gewichtet über `number.[name]_raum_leistungsanteil` (z. B. 0,8 für den Kreis im wärmeren Teil des Raums). Kp/Ki/Kd/Ka müssen auf beiden gleich sein; die Integration warnt im Log, wenn sie auseinanderlaufen. Die Ventile bewegen sich zeitversetzt, was den gemeinsamen Vorlauf schont.
-- **Mehrere Heizungstypen im Raum** (Fußboden + Handtuchheizkörper): Der Heizkörper wird automatisch zur **Zusatzheizung** (Option „Rolle im Raum“, Standard „Automatisch“): Zweipunkt auf die vorhergesagte Temperatur, ein ab 0,5 K unter Soll, aus ab 0,1 K unter Soll, ohne eigenes Lernen. Der Fußboden trägt die Grundlast und lernt den Bedarf, der Heizkörper fängt nur schnelle Einbrüche (Duschen, Tür) ab. Beide bekommen denselben Sollwert.
+- **Mehrere Heizungstypen im Raum** (Fußboden + Handtuchheizkörper): Der Heizkörper wird automatisch zur **Zusatzheizung** (Option „Rolle im Raum“, Standard „Automatisch“): Zweipunkt, ein ab gemessenen 0,5 K unter Soll, aus ab 0,1 K unter Soll, ohne eigenes Lernen. Der Fußboden trägt die Grundlast und lernt den Bedarf, der Heizkörper fängt nur schnelle Einbrüche (Duschen, Tür) ab. Beide bekommen denselben Sollwert.
 - **TRV-Sensor als Notfall-Quelle**: nur, wenn sein Offset zum Raumsensor stabil ist (Attribut `trv_sensor_trusted`). Ein Bosch am Rücklauf oder ein TRVZB in der ClouSet-Box misst Rohrtemperatur, sobald Wasser fließt; das erkennt die Integration selbst und hält dann lieber den gelernten Bedarf.
 - **Ventil-Öffnungsbeginn bestimmen**: In der Raum-CSV stehen `trv_local_temp` und `valve_opening_percent`. Steigt die TRV-Temperatur erst ab z. B. 12 % Öffnung deutlich an, ist das der Öffnungsbeginn → `number.[name]_ventil_offnungsbeginn`.
 - **Fenster**: Sensoren werden beim Start und in jedem Regelzyklus geprüft. Ein Fenster, das beim HA-Neustart bereits offen war, oder ein verpasstes Zigbee-Ereignis führt nicht zu Heizen bei offenem Fenster.
@@ -298,6 +300,29 @@ Beide über Zigbee2MQTT.
 - Der erste Durchlauf erfolgt 7 Tage nach Aktivierung
 
 ## 📄 Changelog
+
+### v2.8.0 (2026-12-31) – Sollwertwechsel, Abwesenheit, Handtuchheizkörper 🧳
+
+Auswertung 9.–31.12., Details in `docs/analyse-2026-12-31.md`. Keine Migration, alle Entitäten und Lernwerte bleiben.
+
+- **Sollwert anheben**: Bisher hat der Regler die Aufheizzeit des Estrichs als fehlenden Grundbedarf gelernt. Am 30.12. stieg der I-Anteil nach +0,5 K von 5 auf 13 %, das Wohnzimmer lag danach stundenlang 0,4 K über dem Soll. Jetzt folgt der Regler einer Rampe von 0,25 K/h und lernt nur, was der Raum dahinter zurückbleibt. Große Sprünge laden den Estrich nicht mehr mit voller Leistung auf.
+- **Sollwert senken**: Beim Auskühlen wird bis zu 48 h nichts verlernt, und die Zeit zählt nicht in die Regelgüte.
+- **Abwesenheit**: neue Aktionen `soncloutrv.set_away` (Absenktemperatur, optional Rückkehrzeit) und `soncloutrv.clear_away`. Der bisherige Sollwert wird gemerkt, auch über einen Neustart. Mit Rückkehrzeit wird rechtzeitig vorgeheizt. Ein von Hand gesetzter Sollwert beendet die Abwesenheit. Attribute `away`, `away_until`, `away_return_target`.
+- **Handtuchheizkörper (Zusatzheizung)**: schaltet nur noch ein, wenn wirklich 0,5 K unter Soll gemessen werden. Bisher reichte ein einzelner Sensorsprung, der hochgerechnet wurde (26.12.: an bei 0,1 K unter Soll). Nach dem Anheben des Sollwerts arbeitet zuerst der Fußboden.
+- **Raummodell**: Obergrenze der Zeitkonstante 500 statt 200 h, Ausreißer wie Lüften verschieben das Modell höchstens noch um 0,3 K/h pro Schritt. Es lernt jetzt auch in ausgeschalteten Räumen und pausiert beim Fußboden, solange der Handtuchheizkörper heizt. Es steuert weiterhin nicht mit.
+- **Home Assistant 2026.12**: Die Warnungen zu `_attr_current_temperature`, `_attr_target_temperature` und `_attr_temperature_unit` sind behoben (die alten Namen fallen in 2027.11 weg). Ältere Versionen laufen weiter.
+- **Simulation** (`python3 tests/sim_setpoint.py`):
+
+| Szenario | Messgröße | v2.7.2 | v2.8.0 |
+|---|---|---|---|
+| 22,2 → 21,0 → 21,5 °C | höchste Übertemperatur | 0,26 K | 0,17 K |
+| 18 → 22,2 °C | höchste Übertemperatur | 3,42 K | 0,26 K |
+| 18 → 22,2 °C | bis 0,2 K unter Soll | 3,3 h | 11,3 h |
+| jede Nacht 1,5 K weniger | Stunden über Soll +0,3 K (8 Tage) | 1,3 | 0 |
+| ohne Sollwertänderung | alles | gleich | gleich |
+
+- Der Preis: Nach einer tiefen Absenkung dauert das Aufheizen deutlich länger, dafür ohne Überheizen. Mit Rückkehrzeit fällt das nicht auf. Der Handtuchheizkörper läuft in `sim_bath.py` nur noch 2 statt 12 % der Zeit, die Regelabweichung im Bad steigt dort von 0,28 auf 0,31 K RMS.
+- 93 automatische Tests.
 
 ### v2.7.2 (2026-11-26) – Fußboden heizt nicht mehr gegen langes Lüften 🪟
 
