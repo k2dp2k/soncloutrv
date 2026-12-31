@@ -220,3 +220,20 @@ def test_model_predict_matches_forecast():
     _drive(model, a=0.05, b=2.0, c=0.1, days=3, heat=True)
     fc = model.forecast(21.0, 5.0, 40.0)
     assert abs(model.predict(21.0, 5.0, 40.0, 3.0) - next(v for m, v in fc if m == 180)) < 0.01
+
+
+def test_airing_barely_moves_a_trained_model():
+    """31.12.2026: one airing pushed the time constant to its limit."""
+    model = ThermalModel(floor_lag_h=2.0)
+    temp, outside = _drive(model, a=0.01, b=1.0, c=0.05, days=10, heat=True)
+    before = model.predict(temp, outside, 0.0, 24.0)
+    t = 10 * 86400.0
+    for i, slope in enumerate((-1.5, -1.9, -0.8, 1.2, 1.0, 0.6)):
+        model.update(t + i * 900.0, temp, slope, outside)
+    assert abs(model.predict(temp, outside, 0.0, 24.0) - before) < 0.4
+
+
+def test_room_slower_than_200_hours_is_identified():
+    model = ThermalModel(floor_lag_h=2.0)
+    _drive(model, a=0.003, b=1.0, c=0.03, days=21, heat=True)
+    assert 230 < model.time_constant_h < 480  # true 333 h

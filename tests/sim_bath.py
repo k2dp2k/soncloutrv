@@ -69,7 +69,8 @@ class Circuit:
 
 class AssistCircuit(Circuit):
     """Role "assist" as implemented in climate.py: two-point on the predicted
-    error, on below target - 0.5 K, off above target - 0.1 K, no learning."""
+    error, on below target - 0.5 K (measured, v2.8), off above target - 0.1 K,
+    no learning."""
 
     ON_BELOW = 0.5
     OFF_BELOW = 0.1
@@ -82,6 +83,8 @@ class AssistCircuit(Circuit):
         res = self.c.compute(
             t, self.target - centre, mode="binary", hysteresis=(self.ON_BELOW - self.OFF_BELOW) / 2
         )
+        if res.demand > 0 and self.opening == 0 and self.c.trend.last > self.target - self.ON_BELOW:
+            res.demand = 0.0
         desired = self.max_opening if res.demand > 0 else 0
         if desired != self.opening:
             self.writes += 1

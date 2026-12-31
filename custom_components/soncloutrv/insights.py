@@ -46,7 +46,9 @@ from typing import Any
 MODEL_VERSION = 2
 
 # Parameter bounds (physically plausible for a flat).
-A_MIN, A_MAX = 0.005, 0.5  # 1/h  -> time constant 2 ... 200 h
+# Flats between heated neighbours lose 0.7 K per day at 6 °C outside with all
+# valves shut (26.-29.12.2026); the former limit of 200 h was too tight.
+A_MIN, A_MAX = 0.002, 0.5  # 1/h  -> time constant 2 ... 500 h
 B_MIN, B_MAX = 0.0, 20.0  # K/h at full demand
 C_MIN, C_MAX = -2.0, 2.0  # K/h
 
@@ -59,6 +61,11 @@ FORGETTING = 0.999
 MAX_SLOPE = 2.0  # K/h
 # Minimum spacing of parameter updates / input tracking.
 MIN_UPDATE_SPACING = 600.0  # s
+# Once the model is trained a single slope may contradict it by at most this
+# much (Huber style robust regression). Airing, showers and radiators move
+# the air by 1-2 K/h, the room itself by 0.05-0.3 K/h: unlimited, one airing
+# outweighs a week of normal data.
+MAX_INNOVATION = 0.3  # K/h
 # Forecasts are only published after this many model updates (~1 day).
 MIN_UPDATES_FOR_FORECAST = 96
 # One step slope residual (K/h, filtered) above which the model no longer
@@ -87,6 +94,7 @@ class ThermalModel:
         self._update_ts: float | None = None
         self.updates = 0
         self._relearn_at = 0  # update count of the last covariance reset
+        self._robust_from = MIN_UPDATES_FOR_FORECAST  # updates before MAX_INNOVATION applies
         self.rmse: float | None = None  # K/h, one step slope residual
 
     # --- persistence -----------------------------------------------------
@@ -156,7 +164,10 @@ class ThermalModel:
             return False
         error = y - sum(theta[i] * x[i] for i in range(3))
         gain = [px[i] / denom for i in range(3)]
-        self.theta = [theta[i] + gain[i] * error for i in range(3)]
+        step = error
+        if self.updates >= self._robust_from:
+            step = _clamp(error, -MAX_INNOVATION, MAX_INNOVATION)
+        self.theta = [theta[i] + gain[i] * step for i in range(3)]
         self.p = [
             [(p[i][j] - gain[i] * px[j]) / FORGETTING for j in range(3)] for i in range(3)
         ]
@@ -174,6 +185,7 @@ class ThermalModel:
             # the covariance open.
             self.p = [[P0[i] if i == j else 0.0 for j in range(3)] for i in range(3)]
             self._relearn_at = self.updates
+            self._robust_from = self.updates + MIN_UPDATES_FOR_FORECAST
         return True
 
     def _project(self) -> None:

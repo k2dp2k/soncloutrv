@@ -19,3 +19,33 @@ exercise_valve:
     entity:
       domain: climate
       integration: soncloutrv
+set_away:
+  name: Abwesenheit starten
+  description: Senkt die Solltemperatur ab und merkt sich die bisherige. Mit Rückkehrzeit wird rechtzeitig vorgeheizt. Ausgeschaltete Kreise bleiben aus.
+  target:
+    entity:
+      domain: climate
+      integration: soncloutrv
+  fields:
+    temperature:
+      name: Absenktemperatur
+      description: Solltemperatur während der Abwesenheit.
+      default: 18
+      selector:
+        number:
+          min: 6
+          max: 25
+          step: 0.5
+          unit_of_measurement: °C
+    until:
+      name: Rückkehr
+      description: Zu diesem Zeitpunkt soll die bisherige Solltemperatur wieder erreicht sein. Ohne Angabe gilt die Absenkung bis „Abwesenheit beenden“.
+      selector:
+        datetime:
+clear_away:
+  name: Abwesenheit beenden
+  description: Stellt die Solltemperatur von vor der Abwesenheit wieder ein.
+  target:
+    entity:
+      domain: climate
+      integration: soncloutrv

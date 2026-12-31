@@ -277,3 +277,81 @@ def test_room_that_really_cools_is_not_a_draft():
     # followed with the full 0.8 K/h as before (a draft would give 21.8)
     assert res.temperature < 20.8
     assert res.demand > 40.0
+
+
+def _cycles(ctrl: RoomController, start: float, hours: float, target: float, temp) -> float:
+    """15 min control cycles; ``temp`` is a function of the hours passed."""
+    t = start
+    for i in range(int(hours * 4)):
+        t = start + i * 900.0
+        ctrl.add_temperature(t, temp(i / 4))
+        ctrl.compute(t, target)
+    return t + 900.0
+
+
+def test_heat_up_does_not_wind_up_the_integral():
+    """30.12.2026: target 21.0 -> 21.5, the room follows after two hours."""
+    ctrl = RoomController("r")
+    ctrl.integral = 5.0
+    t = _cycles(ctrl, 0.0, 4, 21.0, lambda h: 21.0)
+    before = ctrl.integral
+    t = _cycles(ctrl, t, 3, 21.5, lambda h: 21.0 + 0.2 * h)
+    assert ctrl.last_result.demand > 0
+    assert ctrl.integral - before < 1.5  # was about +5
+
+
+def test_room_that_does_not_follow_the_new_target_is_learned():
+    ctrl = RoomController("r")
+    ctrl.integral = 5.0
+    t = _cycles(ctrl, 0.0, 4, 21.0, lambda h: 21.0)
+    before = ctrl.integral
+    _cycles(ctrl, t, 8, 21.5, lambda h: 21.0)
+    assert ctrl.integral - before > 10.0
+    assert ctrl.setpoint_transition is None  # ramp finished
+
+
+def test_coasting_after_a_set_back_unlearns_nothing():
+    ctrl = RoomController("r")
+    ctrl.integral = 8.0
+    t = _cycles(ctrl, 0.0, 4, 22.2, lambda h: 22.2)
+    before = ctrl.integral
+    samples = ctrl.comfort.stats()["samples"]
+    t = _cycles(ctrl, t, 24, 21.0, lambda h: 22.2 - 0.03 * h)
+    assert ctrl.setpoint_transition == "coast"
+    assert ctrl.integral == pytest.approx(before)
+    assert ctrl.last_result.demand == 0.0
+    assert ctrl.comfort.stats()["samples"] <= samples + 1  # intended, not bad control
+    # still too warm after two days: that is foreign heat, learn again
+    _cycles(ctrl, t, 30, 21.0, lambda h: 21.5)
+    assert ctrl.setpoint_transition is None
+    assert ctrl.integral < before
+
+
+def test_large_step_does_not_open_fully_for_hours():
+    ctrl = RoomController("r")
+    ctrl.integral = 5.0
+    t = _cycles(ctrl, 0.0, 4, 18.0, lambda h: 18.0)
+    _cycles(ctrl, t, 1, 22.2, lambda h: 18.0)
+    assert 30.0 < ctrl.last_result.demand < 60.0  # 100 % without the ramp
+
+
+def test_room_model_learns_while_switched_off():
+    ctrl = RoomController("r")
+    for i in range(48):
+        t = i * 900.0
+        ctrl.add_outside_temperature(t, 5.0)
+        ctrl.add_temperature(t, 22.0 - 0.01 * i)
+        ctrl.model.track_input(t, 0.0)
+        ctrl.observe_idle(t)
+    assert ctrl.model.updates == 48
+    assert ctrl.comfort.stats()["samples"] == 0
+
+
+def test_room_model_ignores_the_heat_of_another_heater():
+    ctrl = RoomController("r")
+    ctrl.add_outside_temperature(0.0, 5.0)
+    ctrl.other_heat_until = 3600.0
+    _cycles(ctrl, 0.0, 1, 21.0, lambda h: 21.0)
+    assert ctrl.model.updates == 0
+    _cycles(ctrl, 3600.0, 1, 21.0, lambda h: 21.0)
+    assert ctrl.model.updates == 4
